@@ -25,6 +25,8 @@ import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
+import '../uu/uu_prefs.dart';
+import '../uu/uu_widgets.dart';
 
 final initText = '1' * 1024;
 
@@ -110,6 +112,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   InputModel get inputModel => gFFI.inputModel;
   SessionID get sessionId => gFFI.sessionId;
 
+  // UU-Remote style chrome (right black bar + round mouse buttons).
+  late final bool _uuBar = !isWebDesktop && UuPrefs.sideBar;
+
   final TextEditingController _textController =
       TextEditingController(text: initText);
 
@@ -136,6 +141,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           .showLoading(translate('Connecting...'), onCancel: closeConnection);
     });
     WakelockManager.enable(_uniqueKey);
+    CanvasModel.uuSideBarWidth = _uuBar ? kUuSideBarWidth : 0;
+    if (isAndroid) {
+      // Physical keyboard keys go to the session before the input method.
+      gFFI.invokeMethod("uu_pre_ime", true);
+    }
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
@@ -196,6 +206,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // "Connecting...". Dispatching it here makes teardown happen synchronously on
     // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
     unawaited(bind.sessionClose(sessionId: sessionId));
+    CanvasModel.uuSideBarWidth = 0;
+    if (isAndroid) {
+      gFFI.invokeMethod("uu_pre_ime", false);
+    }
     // https://github.com/flutter/flutter/issues/64935
     super.dispose();
     gFFI.dialogManager.hideMobileActionsOverlay(store: false);
@@ -484,7 +498,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget _bottomWidget() => _showGestureHelp
       ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
+      : (!_uuBar && _showBar && gFFI.ffiModel.pi.displays.isNotEmpty
           ? getBottomAppBar()
           : Offstage());
 
@@ -492,7 +506,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
-    final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    final showActionButton = _uuBar
+        ? (keyboardIsVisible || _showGestureHelp)
+        : (!_showBar || keyboardIsVisible || _showGestureHelp);
 
     return WillPopScope(
       onWillPop: () async {
@@ -545,7 +561,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       : Offstage(),
                 ],
               )),
-          body: Obx(
+          body: _uuWrapBody(Obx(
             () => getRawPointerAndKeyBody(Overlay(
               initialEntries: [
                 OverlayEntry(builder: (context) {
@@ -580,8 +596,119 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                 })
               ],
             )),
-          )),
+          ))),
     );
+  }
+
+  // ---------------- UU-Remote style chrome ----------------
+  Widget _uuWrapBody(Widget body) {
+    if (!_uuBar) return body;
+    return Row(children: [
+      Expanded(child: body),
+      UuSideBar(items: [
+        UuSideBarItem(UuGlyph.menu, '操作', _uuShowMenu),
+        UuSideBarItem(UuGlyph.keyboard, '键盘', (_) => _uuToggleKeyboard()),
+        UuSideBarItem(UuGlyph.desktop,
+            gFFI.ffiModel.isPeerAndroid ? '主页' : '显示桌面', (_) {
+          if (gFFI.ffiModel.isPeerAndroid) {
+            inputModel.onMobileHome();
+          } else if (inputModel.uuMacHost) {
+            inputModel.uuTapHid(0x44); // Mac: F11
+          } else {
+            inputModel.uuTapHid(0x07, modifierHid: 0xE3); // Win+D
+          }
+        }),
+        UuSideBarItem(UuGlyph.windows,
+            gFFI.ffiModel.isPeerAndroid ? '最近任务' : '展示所有窗口', (_) {
+          if (gFFI.ffiModel.isPeerAndroid) {
+            inputModel.onMobileApps();
+          } else if (inputModel.uuMacHost) {
+            inputModel.uuTapHid(0x52, modifierHid: 0xE0); // Ctrl+Up
+          } else {
+            inputModel.uuTapHid(0x2B, modifierHid: 0xE3); // Win+Tab
+          }
+        }),
+      ]),
+    ]);
+  }
+
+  void _uuToggleKeyboard() {
+    if (isWebDesktop || gFFI.ffiModel.viewOnly || !gFFI.ffiModel.keyboard) {
+      return;
+    }
+    if (keyboardVisibilityController.isVisible && _showEdit) {
+      setState(() {
+        _showEdit = false;
+        gFFI.invokeMethod("enable_soft_keyboard", false);
+        _mobileFocusNode.unfocus();
+        _physicalFocusNode.requestFocus();
+      });
+    } else {
+      openKeyboard();
+    }
+  }
+
+  void _uuShowMenu(BuildContext itemContext) async {
+    final size = MediaQuery.of(context).size;
+    final isAndroidPeer = gFFI.ffiModel.isPeerAndroid;
+    final mac = inputModel.uuMacHost;
+    final override = UuPrefs.hostOsOverride(widget.id);
+    String onOff(bool v) => v ? '开' : '关';
+    final entries = <MapEntry<String, VoidCallback>>[
+      if (bind.mainGetBuildinOption(key: kOptionHideToolbarDisplaySettings) !=
+          'Y')
+        MapEntry('显示设置', () => showOptions(context, widget.id, gFFI.dialogManager)),
+      MapEntry('更多操作…', () => showActions(widget.id)),
+      MapEntry(gFFI.ffiModel.touchMode ? '切换到鼠标模式（触控板）' : '切换到触屏模式', () {
+        gFFI.ffiModel.toggleTouchMode();
+        final v = gFFI.ffiModel.touchMode ? 'Y' : 'N';
+        bind.mainSetLocalOption(key: kOptionTouchMode, value: v);
+        setState(() {});
+      }),
+      MapEntry('手势说明', () => setState(() => _showGestureHelp = !_showGestureHelp)),
+      MapEntry('聊天', () => onPressedTextChat(widget.id)),
+      if (!isAndroidPeer)
+        MapEntry(
+            '主机系统：${mac ? 'Mac' : 'Windows'}${override.isEmpty ? '（自动）' : ''}',
+            () {
+          // auto -> Mac -> Windows -> auto
+          final next = override.isEmpty ? 'mac' : (override == 'mac' ? 'win' : '');
+          UuPrefs.setHostOsOverride(widget.id, next);
+          showToast(next.isEmpty
+              ? '主机系统：自动（${inputModel.uuMacHost ? 'Mac' : 'Windows'}）'
+              : '主机系统：${next == 'mac' ? 'Mac' : 'Windows'}');
+          setState(() {});
+        }),
+      if (!isAndroidPeer && mac) ...[
+        MapEntry('Ctrl 当 Cmd：${onOff(UuPrefs.ctrlAsCmd)}',
+            () => UuPrefs.ctrlAsCmd = !UuPrefs.ctrlAsCmd),
+        MapEntry('单按 Shift 切换输入法：${onOff(UuPrefs.shiftSwitchesIme)}',
+            () => UuPrefs.shiftSwitchesIme = !UuPrefs.shiftSwitchesIme),
+        MapEntry('本地大写锁定：${onOff(UuPrefs.localCaps)}',
+            () => UuPrefs.localCaps = !UuPrefs.localCaps),
+      ],
+      MapEntry('断开连接', () => clientClose(sessionId, gFFI)),
+    ];
+    final index = await showMenu<int>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+          size.width - kUuSideBarWidth - 8, 24, kUuSideBarWidth + 8, 0),
+      items: entries
+          .asMap()
+          .entries
+          .map((e) => PopupMenuItem<int>(
+                value: e.key,
+                child: Text(e.value.key,
+                    style: e.value.key == '断开连接'
+                        ? const TextStyle(color: Colors.redAccent)
+                        : null),
+              ))
+          .toList(),
+      elevation: 8,
+    );
+    if (index != null && index < entries.length) {
+      entries[index].value();
+    }
   }
 
   bool _handleLocalKeyEvent(KeyEvent event) => handleMobileLocalKeyEvent(event,
@@ -590,7 +717,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget getRawPointerAndKeyBody(Widget child) {
     final ffiModel = Provider.of<FfiModel>(context);
     return RawPointerMouseRegion(
-      cursor: ffiModel.keyboard ? SystemMouseCursors.none : MouseCursor.defer,
+      cursor: ffiModel.keyboard
+          ? (_uuBar && inputModel.isPhysicalMouse.value
+              // Real mouse: local arrow pointer (no lag), no drawn cursor.
+              ? SystemMouseCursors.basic
+              : SystemMouseCursors.none)
+          : MouseCursor.defer,
       inputModel: inputModel,
       // Disable RawKeyFocusScope before the connecting is established.
       // The "Delete" key on the soft keyboard may be grabbed when inputting the password dialog.
@@ -727,7 +859,19 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   (_showEdit || chatKeyboardRequested),
               showGestureHelp: _showGestureHelp);
         }),
-        if (showCursorPaint) CursorPaint(widget.id),
+        if (_uuBar &&
+            !gFFI.ffiModel.touchMode &&
+            !gFFI.ffiModel.isPeerAndroid &&
+            gFFI.ffiModel.keyboard &&
+            !gFFI.ffiModel.viewOnly &&
+            !(keyboardVisibilityController.isVisible && _showEdit))
+          Positioned.fill(child: UuMouseOverlay(ffi: gFFI)),
+        if (showCursorPaint)
+          _uuBar
+              ? Obx(() => inputModel.isPhysicalMouse.value
+                  ? const Offstage()
+                  : CursorPaint(widget.id))
+              : CursorPaint(widget.id),
         if (gFFI.ffiModel.touchMode)
           FloatingMouse(
             ffi: gFFI,

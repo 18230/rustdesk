@@ -19,10 +19,10 @@ import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import '../widgets/deploy_dialog.dart';
 import '../../models/shortcut_model.dart';
-import '../widgets/dialog.dart';
 import 'home_page.dart';
 import 'mobile_keyboard_shortcuts_page.dart';
 import 'scan_page.dart';
+import 'uu_server_profiles_page.dart';
 
 class SettingsPage extends StatefulWidget implements PageShape {
   @override
@@ -768,13 +768,12 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         SettingsSection(title: Text(translate("Settings")), tiles: [
           if (!disabledSettings && !_hideNetwork && !_hideServer)
             SettingsTile(
-                title: Text(translate('ID/Relay Server')),
+                title: Text('${translate('ID/Relay Server')}（多配置切换）'),
                 leading: Icon(Icons.cloud),
-                onPressed: (context) {
-                  showServerSettings(gFFI.dialogManager, (callback) async {
-                    _isUsingPublicServer = await bind.mainIsUsingPublicServer();
-                    setState(callback);
-                  });
+                onPressed: (context) async {
+                  await openUuServerProfiles(context);
+                  _isUsingPublicServer = await bind.mainIsUsingPublicServer();
+                  if (mounted) setState(() {});
                 }),
           if (!_hideNetwork && !_hideProxy)
             SettingsTile(

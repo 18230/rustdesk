@@ -21,6 +21,7 @@ import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
+import '../mobile/uu/uu_prefs.dart';
 import '../common.dart';
 import '../consts.dart';
 
@@ -950,6 +951,9 @@ class InputModel {
             up: e is KeyUpEvent,
             mapMode: true);
       }
+      if (isMobileAndMapMode && isAndroid && _uuHandleMapKey(e)) {
+        return KeyEventResult.handled;
+      }
       // FIXME: e.character is wrong for dead keys, eg: ^ in de
       newKeyboardMode(
           e.character ?? '',
@@ -962,10 +966,117 @@ class InputModel {
       _restoreFlutterShortcutModifiers(e, mapMode: false);
       _trackFlutterShortcutKey(e.physicalKey, e.logicalKey,
           down: e is KeyDownEvent, up: e is KeyUpEvent);
-      legacyKeyboardMode(e);
+      if (isAndroid && _uuSwapCtrlCmd) {
+        // Mac host: keys sent the legacy way (Enter/Backspace) carry
+        // Ctrl as Cmd too, matching the map-mode keys.
+        final c = ctrl;
+        ctrl = command;
+        command = c;
+        legacyKeyboardMode(e);
+        command = ctrl;
+        ctrl = c;
+      } else {
+        legacyKeyboardMode(e);
+      }
     }
 
     return KeyEventResult.handled;
+  }
+
+  // ---------------- UU-Remote style physical keyboard ----------------
+  bool _uuShiftAlone = false;
+  int _uuShiftDownMs = 0;
+
+  bool get uuMacHost =>
+      peerPlatform != kPeerPlatformAndroid &&
+      UuPrefs.isMacHost(
+          id, peerPlatform, parent.target?.ffiModel.pi.hostname);
+
+  bool get _uuSwapCtrlCmd => uuMacHost && UuPrefs.ctrlAsCmd;
+
+  void _uuSend(int hid, bool down, int lockModes, [String character = '']) {
+    bind.sessionHandleFlutterKeyEvent(
+        sessionId: sessionId,
+        character: character,
+        usbHid: hid,
+        lockModes: lockModes,
+        downOrUp: down);
+  }
+
+  /// Tap a key (HID usage), optionally with one modifier held.
+  void uuTapHid(int hid, {int? modifierHid}) {
+    if (!keyboardPerm || isViewCamera) return;
+    final lock = _buildLockModes(false);
+    if (modifierHid != null) _uuSend(modifierHid, true, lock);
+    _uuSend(hid, true, lock);
+    _uuSend(hid, false, lock);
+    if (modifierHid != null) _uuSend(modifierHid, false, lock);
+  }
+
+  /// Physical keyboard on Android, host is not Android (map mode).
+  /// Returns true when the event was fully sent here.
+  bool _uuHandleMapKey(KeyEvent e) {
+    if (!keyboardPerm || isViewCamera) return false;
+    final mac = uuMacHost;
+    int hid = e.physicalKey.usbHidUsage & 0xFFFF;
+    final firstDown = e is KeyDownEvent;
+    final down = e is KeyDownEvent || e is KeyRepeatEvent;
+    final isShift = hid == 0xE1 || hid == 0xE5;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (firstDown) {
+      if (isShift) {
+        _uuShiftAlone = true;
+        _uuShiftDownMs = nowMs;
+      } else {
+        _uuShiftAlone = false;
+      }
+    }
+    if (!mac) return false;
+
+    final localCaps = UuPrefs.localCaps;
+    // Caps Lock stays local: the key itself is not sent, letters are sent
+    // with Shift while the keyboard's Caps light is on.
+    if (localCaps && hid == 0x39) return true;
+
+    if (UuPrefs.ctrlAsCmd) {
+      if (hid == 0xE0) {
+        hid = 0xE3;
+      } else if (hid == 0xE4) {
+        hid = 0xE7;
+      } else if (hid == 0xE3) {
+        hid = 0xE0;
+      } else if (hid == 0xE7) {
+        hid = 0xE4;
+      }
+    }
+    var lock = _buildLockModes(false);
+    if (localCaps) lock &= ~(1 << 1);
+    final capsOn = HardwareKeyboard.instance.lockModesEnabled
+        .contains(KeyboardLockMode.capsLock);
+    if (localCaps && capsOn && hid >= 0x04 && hid <= 0x1D) {
+      if (down) {
+        final userShift = HardwareKeyboard.instance.isShiftPressed;
+        if (!userShift) _uuSend(0xE1, true, lock);
+        _uuSend(hid, true, lock, (e.character ?? '').toUpperCase());
+        _uuSend(hid, false, lock);
+        if (!userShift) _uuSend(0xE1, false, lock);
+      }
+      return true;
+    }
+    _uuSend(hid, down, lock, e.character ?? '');
+    if (e is KeyUpEvent && isShift) {
+      // A quick lone Shift tap becomes Ctrl+Space (macOS: switch input source).
+      if (_uuShiftAlone &&
+          UuPrefs.shiftSwitchesIme &&
+          nowMs - _uuShiftDownMs < 400) {
+        _uuSend(0xE0, true, lock);
+        _uuSend(0x2C, true, lock);
+        _uuSend(0x2C, false, lock);
+        _uuSend(0xE0, false, lock);
+      }
+      _uuShiftAlone = false;
+    }
+    return true;
   }
 
   void _trackFlutterShortcutKey(

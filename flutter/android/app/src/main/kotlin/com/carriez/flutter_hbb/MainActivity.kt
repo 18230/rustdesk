@@ -20,6 +20,10 @@ import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import android.view.KeyEvent
+import android.view.InputDevice
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.view.WindowManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
@@ -109,6 +113,46 @@ class MainActivity : FlutterActivity() {
                 mapOf("name" to "input", "value" to inputPer.toString())
             )
         }
+    }
+
+    // UU style: while a remote session is open, keys from a real keyboard go
+    // straight to Flutter before the input method (Sogou/Baidu/etc.) can eat
+    // Shift, Ctrl or chords.
+    private var uuPreIme = false
+
+    private fun isPhysicalKeyboardKey(event: KeyEvent): Boolean {
+        val dev = event.device ?: return false
+        if (dev.isVirtual) return false
+        if ((event.source and InputDevice.SOURCE_KEYBOARD) != InputDevice.SOURCE_KEYBOARD) return false
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_POWER, KeyEvent.KEYCODE_HOME,
+            KeyEvent.KEYCODE_APP_SWITCH -> false
+            else -> true
+        }
+    }
+
+    override fun setContentView(view: View?) {
+        if (view == null) {
+            super.setContentView(view)
+            return
+        }
+        val inner: View = view
+        val wrapper = object : FrameLayout(this) {
+            override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+                if (uuPreIme && isPhysicalKeyboardKey(event)) {
+                    try {
+                        if (inner.dispatchKeyEvent(event)) return true
+                    } catch (e: Exception) {
+                        Log.e(logTag, "uu pre-ime dispatch failed: ${e.message}")
+                    }
+                }
+                return super.dispatchKeyEventPreIme(event)
+            }
+        }
+        wrapper.addView(inner, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        super.setContentView(wrapper)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -377,6 +421,10 @@ class MainActivity : FlutterActivity() {
                     } else {
                         result.success(true)
                     }
+                }
+                "uu_pre_ime" -> {
+                    uuPreIme = call.arguments as? Boolean ?: false
+                    result.success(true)
                 }
                 "enable_soft_keyboard" -> {
                     // https://blog.csdn.net/hanye2020/article/details/105553780

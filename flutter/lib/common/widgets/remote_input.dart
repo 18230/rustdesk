@@ -109,6 +109,9 @@ class _RawTouchGestureDetectorRegionState
   Offset? _lastTapDownPositionForMouseMode;
   // Cache global position for onTap (which lacks position info).
   Offset? _lastTapDownGlobalPosition;
+  // UU style long-press drag (mobile mouse mode).
+  bool _uuLongPressDrag = false;
+  Offset _uuLongPressLast = Offset.zero;
 
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
@@ -252,6 +255,11 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onLongPressUp() async {
+    if (_uuLongPressDrag) {
+      _uuLongPressDrag = false;
+      await inputModel.sendMouse('up', MouseButtons.left);
+      return;
+    }
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -276,6 +284,14 @@ class _RawTouchGestureDetectorRegionState
         if (shouldBlockMouseModeEvent()) {
           return;
         }
+        if (isMobile) {
+          // UU style: hold still, then drag = left-button drag.
+          _uuLongPressDrag = true;
+          _uuLongPressLast = _lastTapDownPositionForMouseMode ?? Offset.zero;
+          HapticFeedback.mediumImpact();
+          await inputModel.sendMouse('down', MouseButtons.left);
+          return;
+        }
       }
       await inputModel.tap(MouseButtons.right);
     } else {
@@ -286,6 +302,12 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onLongPressMoveUpdate(LongPressMoveUpdateDetails d) async {
+    if (_uuLongPressDrag) {
+      final delta = d.localPosition - _uuLongPressLast;
+      _uuLongPressLast = d.localPosition;
+      await ffi.cursorModel.updatePan(delta, d.localPosition, false);
+      return;
+    }
     if (!ffiModel.isPeerMobile || isNotTouchBasedDevice()) {
       return;
     }
